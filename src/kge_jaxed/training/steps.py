@@ -62,6 +62,8 @@ def train_step_fn(
         return loss + m.regularization_loss_for_ids(entity_ids, relation_ids)
 
     loss, grads = nnx.value_and_grad(loss_on_model)(model)
+    # For real losses JAX returns dL/dx - i*dL/dy. Optax needs dL/dx + i*dL/dy.
+    grads = jax.tree.map(jnp.conj, grads)
     optimizer.update(model, grads)
     model.apply_constraints()
     return loss
