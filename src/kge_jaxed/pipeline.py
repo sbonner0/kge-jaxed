@@ -10,6 +10,7 @@ import pandas as pd  # type: ignore[import]
 from flax import nnx
 
 from kge_jaxed.datasets.base import BaseDataset
+from kge_jaxed.devices import DeviceLike, resolve_device
 from kge_jaxed.evaluation.metrics import compute_metrics_dataframe
 from kge_jaxed.evaluation.ranking import (
     build_eval_filter_maps,
@@ -52,6 +53,7 @@ class KGEPipeline:
         optimizer_kwargs: dict[str, Any] | None = None,
         seed: int = 42,
         loss_kwargs: dict[str, Any] | None = None,
+        device: DeviceLike = None,
     ) -> None:
         """
         Initialize the KGE training pipeline.
@@ -96,6 +98,10 @@ class KGEPipeline:
         :param loss_kwargs: Extra keyword arguments forwarded when constructing
             the configured loss function.
         :type loss_kwargs: dict[str, Any] | None, optional
+        :param device: JAX device, platform name, or indexed platform name such
+            as ``"cpu"``, ``"gpu:0"``, or ``"cuda:0"``. ``None`` uses JAX's
+            default device.
+        :type device: DeviceLike, optional
         """
 
         model_kwargs = {} if model_kwargs is None else dict(model_kwargs)
@@ -109,26 +115,29 @@ class KGEPipeline:
         self.seed = int(seed)
         self.loss_name = str(loss_name)
         self.loss_kwargs = loss_kwargs
+        self.device = resolve_device(device)
 
         self.epoch = 0
         self.global_step = 0
 
         self.dataset, self.dataset_name = resolve_dataset(dataset, dataset_kwargs)
         self.loss_fn = losses.build(self.loss_name, **self.loss_kwargs)
-        self.rng_manager = RngManager(self.seed)
-        self.model, self.model_name, self.embedding_dim, self.model_kwargs = resolve_model(
-            model,
-            model_kwargs,
-            embedding_dim,
-            dataset=self.dataset,
-            rng_manager=self.rng_manager,
-        )
-        self.optimizer = build_optimizer(
-            self.model,
-            optimizer_name=self.optimizer_name,
-            learning_rate=self.learning_rate,
-            optimizer_kwargs=self.optimizer_kwargs,
-        )
+        with jax.default_device(self.device):
+            self.rng_manager = RngManager(self.seed, self.device)
+            self.model, self.model_name, self.embedding_dim, self.model_kwargs = resolve_model(
+                model,
+                model_kwargs,
+                embedding_dim,
+                dataset=self.dataset,
+                rng_manager=self.rng_manager,
+            )
+            nnx.update(self.model, jax.device_put(nnx.state(self.model), self.device))
+            self.optimizer = build_optimizer(
+                self.model,
+                optimizer_name=self.optimizer_name,
+                learning_rate=self.learning_rate,
+                optimizer_kwargs=self.optimizer_kwargs,
+            )
 
     def _checkpoint_metadata(self) -> dict[str, Any]:
         """
@@ -209,14 +218,15 @@ class KGEPipeline:
                 optimizer_kwargs=self.optimizer_kwargs,
             )
 
-        restored_model, restored_optimizer, metadata = ckpt.restore_checkpoint(
-            checkpoint_path,
-            model=self.model,
-            optimizer=self.optimizer,
-            rebuild_optimizer=rebuild_optimizer,
-            expected_metadata=self._checkpoint_metadata(),
-            warn_metadata_keys={"learning_rate", "optimizer_name", "optimizer_kwargs"},
-        )
+        with jax.default_device(self.device):
+            restored_model, restored_optimizer, metadata = ckpt.restore_checkpoint(
+                checkpoint_path,
+                model=self.model,
+                optimizer=self.optimizer,
+                rebuild_optimizer=rebuild_optimizer,
+                expected_metadata=self._checkpoint_metadata(),
+                warn_metadata_keys={"learning_rate", "optimizer_name", "optimizer_kwargs"},
+            )
         if restored_optimizer is None:
             raise RuntimeError("restore_checkpoint returned no optimizer during pipeline checkpoint restore")
         self.model = restored_model
@@ -278,7 +288,7 @@ class KGEPipeline:
             epoch_losses: list[jax.Array] = []
 
             for batch in self.dataset.iter_batches("train", shuffle=True, seed=self.seed + epoch):
-                batch_array = jnp.asarray(batch)
+                batch_array = jax.device_put(batch, self.device)
                 step_key = self.rng_manager.step_key(global_step, phase=0)
                 loss = train_step_fn(
                     self.model,
@@ -362,22 +372,23 @@ class KGEPipeline:
 
         filter_maps = build_eval_filter_maps(self.dataset, filtered)
 
-        tail_ranks, tail_scores = evaluate_corruption_side(
-            self.model,
-            eval_df,
-            filter_map=filter_maps.tail,
-            corruption_side="tail",
-            num_entities=self.dataset.num_entities,
-            eval_batch_size=eval_batch_size,
-        )
-        head_ranks, head_scores = evaluate_corruption_side(
-            self.model,
-            eval_df,
-            filter_map=filter_maps.head,
-            corruption_side="head",
-            num_entities=self.dataset.num_entities,
-            eval_batch_size=eval_batch_size,
-        )
+        with jax.default_device(self.device):
+            tail_ranks, tail_scores = evaluate_corruption_side(
+                self.model,
+                eval_df,
+                filter_map=filter_maps.tail,
+                corruption_side="tail",
+                num_entities=self.dataset.num_entities,
+                eval_batch_size=eval_batch_size,
+            )
+            head_ranks, head_scores = evaluate_corruption_side(
+                self.model,
+                eval_df,
+                filter_map=filter_maps.head,
+                corruption_side="head",
+                num_entities=self.dataset.num_entities,
+                eval_batch_size=eval_batch_size,
+            )
 
         metrics_df = compute_metrics_dataframe(head_ranks, tail_ranks, ks=ks)
         ranks_df = eval_df.copy()

@@ -1,6 +1,8 @@
+import jax
 import jax.numpy as jnp
 import pandas as pd
 import pytest
+from flax import nnx
 
 import kge_jaxed.training.setup_training as training_setup
 from kge_jaxed.datasets.base import BaseDataset
@@ -103,6 +105,64 @@ def test_pipeline_accepts_model_name_string():
     )
 
     assert pipeline.model_name == "transe"
+
+
+def test_pipeline_places_model_and_optimizer_on_requested_device():
+    pipeline = KGEPipeline(
+        model="transe",
+        loss_name="mrl",
+        dataset=DummyDataset(),
+        embedding_dim=8,
+        device="cpu:0",
+    )
+
+    cpu_device = jax.devices("cpu")[0]
+    model_leaves = jax.tree_util.tree_leaves(nnx.state(pipeline.model, nnx.Param))
+    optimizer_leaves = jax.tree_util.tree_leaves(nnx.state(pipeline.optimizer, nnx.OptState))
+
+    assert pipeline.device == cpu_device
+    assert all(value.devices() == {cpu_device} for value in model_leaves)
+    assert all(value.devices() == {cpu_device} for value in optimizer_leaves)
+
+
+def test_pipeline_moves_prebuilt_model_to_requested_device():
+    dataset = DummyDataset()
+    prebuilt_model = TransE(
+        num_entities=dataset.num_entities,
+        num_relations=dataset.num_relations,
+        entity_embedding_dim=8,
+        rngs=make_model_rngs(0),
+    )
+
+    pipeline = KGEPipeline(
+        model=prebuilt_model,
+        loss_name="mrl",
+        dataset=dataset,
+        device="cpu:0",
+    )
+
+    assert pipeline.model is prebuilt_model
+    assert prebuilt_model.entity_embedding.weights().devices() == {jax.devices("cpu")[0]}
+
+
+def test_pipeline_rejects_unknown_device():
+    with pytest.raises(ValueError, match="not available"):
+        KGEPipeline(
+            model="transe",
+            loss_name="mrl",
+            dataset=DummyDataset(),
+            device="missing-platform:0",
+        )
+
+
+def test_pipeline_rejects_malformed_device():
+    with pytest.raises(ValueError, match="Invalid device"):
+        KGEPipeline(
+            model="transe",
+            loss_name="mrl",
+            dataset=DummyDataset(),
+            device="cpu:not-an-index",
+        )
 
 
 def test_pipeline_accepts_rotate_model_name_string():
