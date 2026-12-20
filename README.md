@@ -290,6 +290,25 @@ Each model has sensible defaults. Embedding kwargs you pass are merged over thos
 | `lp` | Mean or sum of row-wise Lp norms |
 | `np`, `powersum`, `power_sum`, `n3` | Mean or sum of `sum(abs(x) ** p)` per row; `p=3` gives an N3-style penalty |
 
+## Device selection
+
+`KGEPipeline` accepts an optional `device` argument. It can be a JAX device object, a backend name, or a backend
+plus device index:
+
+```python
+pipeline = KGEPipeline(
+    model="transe",
+    dataset="nations",
+    loss_name="mrl",
+    device="gpu:0",
+)
+```
+
+Examples include `"cpu"`, `"cpu:0"`, `"cuda"`, and `"cuda:1"`. If `device` is omitted, JAX's default device is used.
+The selected device controls model initialization, training inputs, and evaluation inputs. Switching to an
+uninitialized backend requires the corresponding JAX backend to be installed and enabled. A backend excluded at
+process startup, for example by setting `JAX_PLATFORMS=cuda`, cannot be selected later by the pipeline.
+
 ## Project layout
 
 The code is meant to be read top to bottom, starting at `KGEPipeline` in `src/kge_jaxed/pipeline.py`. It owns the dataset, model, optimizer and the training loop, and it calls into everything else:
